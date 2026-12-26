@@ -44,6 +44,12 @@ const typeSummaryContainer = document.getElementById('type-summary-container');
 const reportBankSelect = document.getElementById('report_bank');
 const filterBankSelect = document.getElementById('filter-bank');
 const reportResult = document.getElementById('report-result');
+const bankNameSelect = document.getElementById('bank_name');
+const bulkBankNameSelect = document.getElementById('bulk_bank_name');
+const fromBankSelect = document.getElementById('from_bank');
+const toBankSelect = document.getElementById('to_bank');
+
+const DEFAULT_ACCOUNTS = ['SBI', 'CASH', 'FED', 'SBI ACHU', 'NORTH', 'Rashi', 'AMAZON'];
 
 let allTransactions = [];
 let editMode = false;
@@ -55,7 +61,7 @@ let unsubscribeSnapshot = null;
 
 // Search & Filter State
 let searchQuery = '';
-let filterType = 'all'; // 'all' | 'expense' | 'income'
+let filterType = 'all'; // 'all' | 'expense' | 'income' | 'transfer'
 let filterBank = '';
 let isSelectMode = false;
 
@@ -356,6 +362,141 @@ function clearSelection() {
 
 
 // ---------------------------------------------------------
+// ACCOUNT & BALANCE HELPERS
+// ---------------------------------------------------------
+
+function getAllAvailableAccounts() {
+    const accounts = new Set(DEFAULT_ACCOUNTS);
+    allTransactions.forEach(t => {
+        if (t.bank) accounts.add(t.bank);
+        if (t.type === 'transfer' && t.toBank) accounts.add(t.toBank);
+    });
+    return Array.from(accounts).sort();
+}
+
+function computeBankBalances() {
+    const summary = {};
+    const ensure = (name) => {
+        if (!summary[name]) {
+            summary[name] = { income: 0, expense: 0, transferIn: 0, transferOut: 0, net: 0 };
+        }
+        return summary[name];
+    };
+
+    allTransactions.forEach(t => {
+        const amount = parseFloat(t.amount) || 0;
+        if (t.type === 'transfer') {
+            const from = t.bank || 'CASH';
+            const to = t.toBank;
+            ensure(from).transferOut += amount;
+            if (to) ensure(to).transferIn += amount;
+        } else if (t.type === 'income') {
+            ensure(t.bank || 'CASH').income += amount;
+        } else {
+            ensure(t.bank || 'CASH').expense += amount;
+        }
+    });
+
+    Object.keys(summary).forEach(bank => {
+        const d = summary[bank];
+        d.net = (d.income + d.transferIn) - (d.expense + d.transferOut);
+    });
+
+    return summary;
+}
+
+function getAccountBalance(accountName) {
+    if (!accountName) return null;
+    const summary = computeBankBalances();
+    return summary[accountName] ? summary[accountName].net : 0;
+}
+
+function updateTransferBalanceHints() {
+    const fromHint = document.getElementById('from-bank-balance');
+    const toHint = document.getElementById('to-bank-balance');
+    const fromVal = fromBankSelect ? fromBankSelect.value : '';
+    const toVal = toBankSelect ? toBankSelect.value : '';
+
+    if (fromHint) {
+        if (fromVal) {
+            const bal = getAccountBalance(fromVal);
+            fromHint.textContent = `Balance: ₹ ${formatCurrency(bal)}`;
+            fromHint.className = `account-balance-hint ${bal < 0 ? 'negative' : ''}`;
+        } else {
+            fromHint.textContent = '';
+            fromHint.className = 'account-balance-hint';
+        }
+    }
+
+    if (toHint) {
+        if (toVal) {
+            const bal = getAccountBalance(toVal);
+            toHint.textContent = `Balance: ₹ ${formatCurrency(bal)}`;
+            toHint.className = `account-balance-hint ${bal < 0 ? 'negative' : ''}`;
+        } else {
+            toHint.textContent = '';
+            toHint.className = 'account-balance-hint';
+        }
+    }
+}
+
+function clearTransferError() {
+    const errEl = document.getElementById('transfer-error');
+    if (errEl) {
+        errEl.textContent = '';
+        errEl.style.display = 'none';
+    }
+    if (fromBankSelect) fromBankSelect.removeAttribute('aria-invalid');
+    if (toBankSelect) toBankSelect.removeAttribute('aria-invalid');
+}
+
+function showTransferError(message, focusEl) {
+    const errEl = document.getElementById('transfer-error');
+    if (errEl) {
+        errEl.textContent = message;
+        errEl.style.display = 'block';
+    }
+    if (focusEl) {
+        focusEl.setAttribute('aria-invalid', 'true');
+        focusEl.focus();
+    }
+    showToast(message, 'error');
+}
+
+function onTransferBankChange() {
+    clearTransferError();
+    updateTransferBalanceHints();
+}
+
+function swapTransferBanks() {
+    if (!fromBankSelect || !toBankSelect) return;
+    const temp = fromBankSelect.value;
+    fromBankSelect.value = toBankSelect.value;
+    toBankSelect.value = temp;
+    clearTransferError();
+    updateTransferBalanceHints();
+}
+
+function openTransferForm(fromAccount) {
+    if (editMode) {
+        resetForm();
+    }
+    populateBankSelect();
+    setTransactionType('transfer');
+    if (fromAccount && fromBankSelect) {
+        fromBankSelect.value = fromAccount;
+        if (toBankSelect && toBankSelect.value === fromAccount) {
+            toBankSelect.value = '';
+        }
+    }
+    clearTransferError();
+    updateTransferBalanceHints();
+    openTab('add-transaction');
+    const amountInput = document.getElementById('amount');
+    if (amountInput) amountInput.focus();
+}
+
+// ---------------------------------------------------------
 // RENDER TRANSACTIONS (MOBILE CARDS & DESKTOP TABLE)
 // ---------------------------------------------------------
 
@@ -366,21 +507,29 @@ function getFilteredTransactions() {
             return false;
         }
 
-        // Bank filter
-        if (filterBank && t.bank !== filterBank) {
-            return false;
+        // Bank filter (include both source and destination for transfers)
+        if (filterBank) {
+            const matchesFrom = t.bank === filterBank;
+            const matchesTo = t.type === 'transfer' && t.toBank === filterBank;
+            if (!matchesFrom && !matchesTo) {
+                return false;
+            }
         }
 
         // Search query
         if (searchQuery) {
             const desc = (t.description || '').toLowerCase();
             const bank = (t.bank || '').toLowerCase();
+            const toBank = (t.toBank || '').toLowerCase();
             const details = (t.details || '').toLowerCase();
+            const typeText = (t.type || '').toLowerCase();
             const amount = String(t.amount || '');
             const date = (t.date || '').toLowerCase();
 
             if (!desc.includes(searchQuery) && 
                 !bank.includes(searchQuery) && 
+                !toBank.includes(searchQuery) &&
+                !typeText.includes(searchQuery) &&
                 !details.includes(searchQuery) && 
                 !amount.includes(searchQuery) &&
                 !date.includes(searchQuery)) {
@@ -409,14 +558,25 @@ function renderTransactionsTable() {
             filtered.forEach(t => {
                 const isSelected = selectedIds.has(t.id);
                 const isIncome = t.type === 'income';
+                const isTransfer = t.type === 'transfer';
                 const card = document.createElement('div');
-                card.className = `tx-card ${isIncome ? 'income-card' : 'expense-card'}`;
+                card.className = `tx-card ${isTransfer ? 'transfer-card' : (isIncome ? 'income-card' : 'expense-card')}`;
                 
                 const formattedDate = formatDateDisplay(t.date);
-                const sign = isIncome ? '+' : '-';
-                const iconSvg = isIncome 
-                    ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>`
-                    : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>`;
+                const sign = isTransfer ? '' : (isIncome ? '+' : '-');
+                const iconSvg = isTransfer
+                    ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`
+                    : (isIncome 
+                        ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>`
+                        : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>`);
+
+                const categoryLabel = isTransfer
+                    ? `Transfer`
+                    : (t.description || 'Uncategorized');
+
+                const tagsHtml = isTransfer
+                    ? `<span class="tx-bank-badge transfer-route-badge">${escapeHtml(t.bank || 'CASH')} → ${escapeHtml(t.toBank || '')}</span>`
+                    : `<span class="tx-bank-badge">${escapeHtml(t.bank || 'CASH')}</span>`;
 
                 card.innerHTML = `
                     <div class="tx-checkbox-wrap" style="${isSelectMode ? 'display: flex;' : 'display: none;'}">
@@ -427,12 +587,12 @@ function renderTransactionsTable() {
                     </div>
                     <div class="tx-info">
                         <div class="tx-header-row">
-                            <span class="tx-category">${escapeHtml(t.description || 'Uncategorized')}</span>
-                            <span class="tx-amount">${sign} ${formatCurrency(t.amount)}</span>
+                            <span class="tx-category">${escapeHtml(categoryLabel)}</span>
+                            <span class="tx-amount">${sign}${sign ? ' ' : ''}₹ ${formatCurrency(t.amount)}</span>
                         </div>
                         <div class="tx-meta-row">
                             <div class="tx-tags">
-                                <span class="tx-bank-badge">${escapeHtml(t.bank || 'CASH')}</span>
+                                ${tagsHtml}
                                 ${t.details ? `<span class="tx-details" title="${escapeHtml(t.details)}">${escapeHtml(t.details)}</span>` : ''}
                             </div>
                             <span class="tx-date">${formattedDate}</span>
@@ -461,19 +621,31 @@ function renderTransactionsTable() {
         } else {
             filtered.forEach(t => {
                 const row = document.createElement('tr');
-                row.className = t.type === 'income' ? 'income-row' : 'expense-row';
                 const isSelected = selectedIds.has(t.id);
                 const isIncome = t.type === 'income';
+                const isTransfer = t.type === 'transfer';
+                row.className = isTransfer ? 'transfer-row' : (isIncome ? 'income-row' : 'expense-row');
+
+                const typeBg = isTransfer ? 'var(--transfer-bg)' : (isIncome ? 'var(--income-bg)' : 'var(--expense-bg)');
+                const typeColor = isTransfer ? 'var(--transfer-dark)' : (isIncome ? 'var(--income-dark)' : 'var(--expense-dark)');
+                const amountColor = isTransfer ? 'var(--transfer-dark)' : (isIncome ? 'var(--income)' : 'var(--expense)');
+                const amountText = isTransfer
+                    ? `₹ ${formatCurrency(t.amount)}`
+                    : `${isIncome ? '+' : '-'} ${formatCurrency(t.amount)}`;
+                const bankHtml = isTransfer
+                    ? `<span class="tx-bank-badge transfer-route-badge">${escapeHtml(t.bank || '')} → ${escapeHtml(t.toBank || '')}</span>`
+                    : `<span class="tx-bank-badge">${escapeHtml(t.bank || '')}</span>`;
+                const categoryText = isTransfer ? 'Account Transfer' : (t.description || '');
 
                 row.innerHTML = `
                     <td class="no-print" style="text-align: center;">
                         <input type="checkbox" class="row-checkbox" data-id="${t.id}" ${isSelected ? 'checked' : ''} onchange="handleRowSelection(event, '${t.id}')">
                     </td>
                     <td>${t.date}</td>
-                    <td><span class="${isIncome ? 'tx-bank-badge' : 'tx-bank-badge'}" style="background: ${isIncome ? 'var(--income-bg)' : 'var(--expense-bg)'}; color: ${isIncome ? 'var(--income-dark)' : 'var(--expense-dark)'};">${capitalize(t.type)}</span></td>
-                    <td style="font-weight: 700; color: ${isIncome ? 'var(--income)' : 'var(--expense)'};">${isIncome ? '+' : '-'} ${formatCurrency(t.amount)}</td>
-                    <td><strong>${escapeHtml(t.description || '')}</strong></td>
-                    <td><span class="tx-bank-badge">${escapeHtml(t.bank || '')}</span></td>
+                    <td><span class="tx-bank-badge" style="background: ${typeBg}; color: ${typeColor};">${capitalize(t.type)}</span></td>
+                    <td style="font-weight: 700; color: ${amountColor};">${amountText}</td>
+                    <td><strong>${escapeHtml(categoryText)}</strong></td>
+                    <td>${bankHtml}</td>
                     <td style="color: var(--text-secondary);">${escapeHtml(t.details || '')}</td>
                     <td class="action-buttons no-print" style="text-align: center;">
                         <div class="action-menu">
@@ -615,16 +787,30 @@ function applyBulkEdit(e) {
     if (updateBank) data.bank = document.getElementById('bulk_bank_name').value;
     if (updateDesc) data.description = document.getElementById('bulk_description').value.trim();
 
+    let updatedCount = 0;
+    let skippedTransfers = 0;
+
     if (isDemoMode) {
         allTransactions.forEach(t => {
-            if (selectedIds.has(t.id)) {
-                if (updateType) t.type = data.type;
-                if (updateBank) t.bank = data.bank;
-                if (updateDesc) t.description = data.description;
+            if (!selectedIds.has(t.id)) return;
+            if (t.type === 'transfer' && (updateType || updateBank)) {
+                skippedTransfers++;
+                if (updateDesc) {
+                    t.description = data.description;
+                    updatedCount++;
+                }
+                return;
             }
+            if (updateType) t.type = data.type;
+            if (updateBank) t.bank = data.bank;
+            if (updateDesc) t.description = data.description;
+            updatedCount++;
         });
         saveDemoTransactions();
-        showToast(`${selectedIds.size} transactions updated.`, "success");
+        const msg = skippedTransfers > 0
+            ? `${updatedCount} updated (${skippedTransfers} transfer${skippedTransfers > 1 ? 's' : ''} skipped for type/account).`
+            : `${updatedCount} transaction${updatedCount !== 1 ? 's' : ''} updated.`;
+        showToast(msg, updatedCount > 0 ? "success" : "info");
         selectedIds.clear();
         const selectAll = document.getElementById('select-all');
         if (selectAll) selectAll.checked = false;
@@ -635,12 +821,31 @@ function applyBulkEdit(e) {
 
     const batch = db.batch();
     selectedIds.forEach(id => {
+        const t = allTransactions.find(x => x.id === id);
+        if (!t) return;
+        const itemData = { ...data };
+        if (t.type === 'transfer' && (updateType || updateBank)) {
+            skippedTransfers++;
+            delete itemData.type;
+            delete itemData.bank;
+            if (Object.keys(itemData).length === 0) return;
+        }
         const ref = db.collection(collectionName).doc(id);
-        batch.update(ref, data);
+        batch.update(ref, itemData);
+        updatedCount++;
     });
     
+    if (updatedCount === 0) {
+        showToast("Transfers cannot be bulk-edited for type or account. Edit each transfer individually.", "info");
+        closeBulkEdit();
+        return;
+    }
+
     batch.commit().then(() => {
-        showToast(`${selectedIds.size} transactions updated.`, "success");
+        const msg = skippedTransfers > 0
+            ? `${updatedCount} updated (${skippedTransfers} transfer${skippedTransfers > 1 ? 's' : ''} skipped for type/account).`
+            : `${updatedCount} transaction${updatedCount !== 1 ? 's' : ''} updated.`;
+        showToast(msg, "success");
         selectedIds.clear();
         const selectAll = document.getElementById('select-all');
         if (selectAll) selectAll.checked = false;
@@ -656,6 +861,7 @@ function renderStats() {
     let totalExpense = 0;
 
     allTransactions.forEach(t => {
+        if (t.type === 'transfer') return;
         const amount = parseFloat(t.amount) || 0;
         if (t.type === 'income') {
             totalIncome += amount;
@@ -679,22 +885,7 @@ function renderStats() {
 // ---------------------------------------------------------
 
 function renderBankSummary() {
-    const bankSummary = {};
-
-    allTransactions.forEach(t => {
-        const bank = t.bank || 'CASH';
-        if (!bankSummary[bank]) {
-            bankSummary[bank] = { income: 0, expense: 0 };
-        }
-
-        const amount = parseFloat(t.amount) || 0;
-        if (t.type === 'income') {
-            bankSummary[bank].income += amount;
-        } else {
-            bankSummary[bank].expense += amount;
-        }
-    });
-
+    const bankSummary = computeBankBalances();
     const sortedBanks = Object.keys(bankSummary).sort();
 
     // 1. Populate Bank Cards Grid for Mobile
@@ -705,8 +896,11 @@ function renderBankSummary() {
         } else {
             sortedBanks.forEach(bank => {
                 const data = bankSummary[bank];
-                const net = data.income - data.expense;
+                const net = data.net;
                 const isPositive = net >= 0;
+                const totalIn = data.income + data.transferIn;
+                const totalOut = data.expense + data.transferOut;
+                const hasTransfers = data.transferIn > 0 || data.transferOut > 0;
 
                 const card = document.createElement('div');
                 card.className = 'bank-card';
@@ -728,13 +922,23 @@ function renderBankSummary() {
                     <div class="bank-metrics">
                         <div class="bank-metric-item">
                             <span class="bank-metric-label">In</span>
-                            <span class="bank-metric-val" style="color: var(--income);">+₹${formatCurrency(data.income)}</span>
+                            <span class="bank-metric-val" style="color: var(--income);">+₹${formatCurrency(totalIn)}</span>
                         </div>
                         <div class="bank-metric-item" style="text-align: right;">
                             <span class="bank-metric-label">Out</span>
-                            <span class="bank-metric-val" style="color: var(--expense);">-₹${formatCurrency(data.expense)}</span>
+                            <span class="bank-metric-val" style="color: var(--expense);">-₹${formatCurrency(totalOut)}</span>
                         </div>
                     </div>
+                    ${hasTransfers ? `
+                        <div class="bank-transfer-sub">
+                            ${data.transferIn > 0 ? `<span>Trf In: +₹${formatCurrency(data.transferIn)}</span>` : '<span></span>'}
+                            ${data.transferOut > 0 ? `<span>Trf Out: -₹${formatCurrency(data.transferOut)}</span>` : ''}
+                        </div>
+                    ` : ''}
+                    <button type="button" class="btn-card-transfer no-print" data-bank="${escapeHtml(bank)}" onclick="openTransferForm(this.getAttribute('data-bank'))">
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+                        <span>Transfer from ${escapeHtml(bank)}</span>
+                    </button>
                 `;
                 bankCardsGrid.appendChild(card);
             });
@@ -746,14 +950,21 @@ function renderBankSummary() {
         bankSummaryBody.innerHTML = '';
 
         if (sortedBanks.length === 0) {
-            bankSummaryBody.innerHTML = '<tr><td colspan="4" style="text-align: center; color: var(--text-muted);">No data available.</td></tr>';
+            bankSummaryBody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">No data available.</td></tr>';
             return;
         }
 
         sortedBanks.forEach(bank => {
             const data = bankSummary[bank];
-            const net = data.income - data.expense;
+            const net = data.net;
+            const trfNet = data.transferIn - data.transferOut;
             const rowClass = net >= 0 ? 'income-row' : 'expense-row';
+            const trfDisplay = trfNet === 0
+                ? '—'
+                : `${trfNet > 0 ? '+' : '-'}₹ ${formatCurrency(Math.abs(trfNet))}`;
+            const trfColor = trfNet === 0
+                ? 'var(--text-muted)'
+                : (trfNet > 0 ? 'var(--transfer-dark)' : 'var(--expense)');
 
             const row = document.createElement('tr');
             row.className = rowClass;
@@ -761,6 +972,7 @@ function renderBankSummary() {
                 <td><strong>${escapeHtml(bank)}</strong></td>
                 <td style="color: var(--income);">₹ ${formatCurrency(data.income)}</td>
                 <td style="color: var(--expense);">₹ ${formatCurrency(data.expense)}</td>
+                <td style="color: ${trfColor}; font-weight: 600;">${trfDisplay}</td>
                 <td style="font-weight: 700;">₹ ${formatCurrency(net)}</td>
             `;
             bankSummaryBody.appendChild(row);
@@ -778,12 +990,18 @@ function renderTypeSummary() {
 
     allTransactions.forEach(t => {
         const month = (t.date || '').substring(0, 7) || 'Unknown';
-        const desc = t.description || 'Other';
-
-        if (!summary[month]) summary[month] = { categories: {}, totalExpense: 0, totalIncome: 0 };
-        if (!summary[month].categories[desc]) summary[month].categories[desc] = { income: 0, expense: 0 };
+        if (!summary[month]) summary[month] = { categories: {}, totalExpense: 0, totalIncome: 0, transferTotal: 0, transferCount: 0 };
 
         const amount = parseFloat(t.amount) || 0;
+        if (t.type === 'transfer') {
+            summary[month].transferTotal += amount;
+            summary[month].transferCount += 1;
+            return;
+        }
+
+        const desc = t.description || 'Other';
+        if (!summary[month].categories[desc]) summary[month].categories[desc] = { income: 0, expense: 0 };
+
         if (t.type === 'income') {
             summary[month].categories[desc].income += amount;
             summary[month].totalIncome += amount;
@@ -844,6 +1062,14 @@ function renderTypeSummary() {
             `;
         });
 
+        const transferNoteHtml = monthData.transferCount > 0
+            ? `<div class="month-transfer-note">Internal transfers (excluded from spending): <strong>₹ ${formatCurrency(monthData.transferTotal)}</strong> (${monthData.transferCount} transfer${monthData.transferCount > 1 ? 's' : ''})</div>`
+            : '';
+
+        if (!categoriesHtml && transferNoteHtml) {
+            categoriesHtml = '<p style="font-size: 0.88rem; color: var(--text-muted);">No income or expense categories in this month.</p>';
+        }
+
         card.innerHTML = `
             <div class="month-group-header">
                 <div class="month-title">
@@ -855,6 +1081,7 @@ function renderTypeSummary() {
                 </div>
             </div>
             ${categoriesHtml}
+            ${transferNoteHtml}
         `;
 
         typeSummaryContainer.appendChild(card);
@@ -862,34 +1089,35 @@ function renderTypeSummary() {
 }
 
 function populateBankSelect() {
-    const banks = new Set(allTransactions.map(t => t.bank).filter(b => b));
-    const sortedBanks = Array.from(banks).sort();
+    const usedBanks = new Set();
+    allTransactions.forEach(t => {
+        if (t.bank) usedBanks.add(t.bank);
+        if (t.type === 'transfer' && t.toBank) usedBanks.add(t.toBank);
+    });
+    const sortedUsedBanks = Array.from(usedBanks).sort();
+    const allAvailableAccounts = getAllAvailableAccounts();
 
-    // Populate Report Bank Select
-    if (reportBankSelect) {
-        const currentVal = reportBankSelect.value;
-        reportBankSelect.innerHTML = '<option value="">-- Select Bank --</option>';
-        sortedBanks.forEach(bank => {
+    const fillSelect = (selectEl, placeholder, items) => {
+        if (!selectEl) return;
+        const currentVal = selectEl.value;
+        selectEl.innerHTML = `<option value="">${placeholder}</option>`;
+        items.forEach(bank => {
             const option = document.createElement('option');
             option.value = bank;
             option.textContent = bank;
-            reportBankSelect.appendChild(option);
+            selectEl.appendChild(option);
         });
-        reportBankSelect.value = currentVal;
-    }
+        selectEl.value = currentVal;
+    };
 
-    // Populate Toolbar Filter Bank Select
-    if (filterBankSelect) {
-        const currentFilter = filterBankSelect.value;
-        filterBankSelect.innerHTML = '<option value="">All Accounts</option>';
-        sortedBanks.forEach(bank => {
-            const option = document.createElement('option');
-            option.value = bank;
-            option.textContent = bank;
-            filterBankSelect.appendChild(option);
-        });
-        filterBankSelect.value = currentFilter;
-    }
+    fillSelect(reportBankSelect, '-- Select Bank --', sortedUsedBanks);
+    fillSelect(filterBankSelect, 'All Accounts', sortedUsedBanks);
+    fillSelect(fromBankSelect, '-- Select Source Account --', allAvailableAccounts);
+    fillSelect(toBankSelect, '-- Select Destination Account --', allAvailableAccounts);
+    fillSelect(bankNameSelect, '-- Select Account --', allAvailableAccounts);
+    fillSelect(bulkBankNameSelect, '-- Select --', allAvailableAccounts);
+
+    updateTransferBalanceHints();
 }
 
 
@@ -901,12 +1129,33 @@ function setTransactionType(type) {
     const hiddenSelect = document.getElementById('transaction_type');
     const segExpense = document.getElementById('segment-expense');
     const segIncome = document.getElementById('segment-income');
+    const segTransfer = document.getElementById('segment-transfer');
+    const standardRow = document.getElementById('standard-fields-row');
+    const transferRow = document.getElementById('transfer-fields-row');
+    const formDesc = document.querySelector('#add-transaction .card-form .section-desc');
     
     hiddenSelect.value = type;
+
+    if (segExpense) {
+        segExpense.className = 'segment-btn';
+        segExpense.setAttribute('aria-checked', 'false');
+    }
+    if (segIncome) {
+        segIncome.className = 'segment-btn';
+        segIncome.setAttribute('aria-checked', 'false');
+    }
+    if (segTransfer) {
+        segTransfer.className = 'segment-btn';
+        segTransfer.setAttribute('aria-checked', 'false');
+    }
     
     if (type === 'expense') {
         segExpense.className = 'segment-btn active expense-active';
-        segIncome.className = 'segment-btn';
+        segExpense.setAttribute('aria-checked', 'true');
+        if (standardRow) standardRow.style.display = '';
+        if (transferRow) transferRow.style.display = 'none';
+        if (formDesc && !editMode) formDesc.textContent = 'Record your spending or incoming funds';
+        clearTransferError();
         submitBtn.className = 'btn-expense';
         if (!editMode) {
             submitBtn.innerHTML = `
@@ -914,14 +1163,34 @@ function setTransactionType(type) {
                 <span>Add Expense</span>
             `;
         }
-    } else {
+    } else if (type === 'income') {
         segIncome.className = 'segment-btn active income-active';
-        segExpense.className = 'segment-btn';
+        segIncome.setAttribute('aria-checked', 'true');
+        if (standardRow) standardRow.style.display = '';
+        if (transferRow) transferRow.style.display = 'none';
+        if (formDesc && !editMode) formDesc.textContent = 'Record your spending or incoming funds';
+        clearTransferError();
         submitBtn.className = 'btn-income';
         if (!editMode) {
             submitBtn.innerHTML = `
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
                 <span>Add Income</span>
+            `;
+        }
+    } else {
+        if (segTransfer) {
+            segTransfer.className = 'segment-btn active transfer-active';
+            segTransfer.setAttribute('aria-checked', 'true');
+        }
+        if (standardRow) standardRow.style.display = 'none';
+        if (transferRow) transferRow.style.display = '';
+        if (formDesc && !editMode) formDesc.textContent = 'Move funds cleanly between any two of your accounts';
+        populateBankSelect();
+        submitBtn.className = 'btn-transfer';
+        if (!editMode) {
+            submitBtn.innerHTML = `
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+                <span>Transfer Amount</span>
             `;
         }
     }
@@ -958,22 +1227,57 @@ transactionForm.addEventListener('submit', (e) => {
         return;
     }
 
+    const txType = document.getElementById('transaction_type').value;
     const amountVal = parseFloat(document.getElementById('amount').value);
     if (isNaN(amountVal) || amountVal <= 0) {
         showToast("Please enter a valid amount.", "error");
+        document.getElementById('amount').focus();
         return;
     }
 
-    const data = {
-        type: document.getElementById('transaction_type').value,
-        amount: amountVal,
-        date: document.getElementById('transaction_date').value,
-        description: document.getElementById('description').value.trim() || 'General',
-        bank: document.getElementById('bank_name').value || 'CASH',
-        details: document.getElementById('account_number').value.trim(),
-        timestamp: firebase.firestore.FieldValue.serverTimestamp(),
-        userId: currentUserId
-    };
+    clearTransferError();
+
+    let data;
+    if (txType === 'transfer') {
+        const fromBank = fromBankSelect ? fromBankSelect.value : '';
+        const toBank = toBankSelect ? toBankSelect.value : '';
+
+        if (!fromBank) {
+            showTransferError("Please select the source (From) account.", fromBankSelect);
+            return;
+        }
+        if (!toBank) {
+            showTransferError("Please select the destination (To) account.", toBankSelect);
+            return;
+        }
+        if (fromBank === toBank) {
+            showTransferError("From and To accounts must be different.", toBankSelect);
+            return;
+        }
+
+        data = {
+            type: 'transfer',
+            amount: amountVal,
+            date: document.getElementById('transaction_date').value,
+            description: 'Transfer',
+            bank: fromBank,
+            toBank: toBank,
+            details: document.getElementById('account_number').value.trim(),
+            timestamp: firebase.firestore.FieldValue.serverTimestamp(),
+            userId: currentUserId
+        };
+    } else {
+        data = {
+            type: txType,
+            amount: amountVal,
+            date: document.getElementById('transaction_date').value,
+            description: document.getElementById('description').value.trim() || 'General',
+            bank: document.getElementById('bank_name').value || 'CASH',
+            details: document.getElementById('account_number').value.trim(),
+            timestamp: firebase.firestore.FieldValue.serverTimestamp(),
+            userId: currentUserId
+        };
+    }
 
     if (isDemoMode) {
         if (editMode && currentEditId) {
@@ -981,7 +1285,7 @@ transactionForm.addEventListener('submit', (e) => {
             if (idx !== -1) {
                 allTransactions[idx] = { id: currentEditId, ...data };
                 saveDemoTransactions();
-                showToast('Transaction updated successfully!', 'success');
+                showToast(txType === 'transfer' ? 'Transfer updated successfully!' : 'Transaction updated successfully!', 'success');
                 resetForm();
                 renderAll();
             }
@@ -989,7 +1293,7 @@ transactionForm.addEventListener('submit', (e) => {
             const newId = 'demo-' + Date.now();
             allTransactions.unshift({ id: newId, ...data });
             saveDemoTransactions();
-            showToast('Transaction added successfully!', 'success');
+            showToast(txType === 'transfer' ? `Transferred ₹ ${formatCurrency(amountVal)} from ${data.bank} to ${data.toBank}!` : 'Transaction added successfully!', 'success');
             resetForm();
             renderAll();
         }
@@ -997,26 +1301,30 @@ transactionForm.addEventListener('submit', (e) => {
     }
 
     if (editMode && currentEditId) {
+        const updatePayload = { ...data };
+        if (txType !== 'transfer') {
+            updatePayload.toBank = firebase.firestore.FieldValue.delete();
+        }
         // Update
-        db.collection(collectionName).doc(currentEditId).update(data)
+        db.collection(collectionName).doc(currentEditId).update(updatePayload)
             .then(() => {
-                showToast('Transaction updated successfully!', 'success');
+                showToast(txType === 'transfer' ? 'Transfer updated successfully!' : 'Transaction updated successfully!', 'success');
                 resetForm();
             })
             .catch(err => {
                 console.error("Error updating document: ", err);
-                showToast('Error updating transaction.', 'error');
+                showToast(txType === 'transfer' ? 'Error updating transfer.' : 'Error updating transaction.', 'error');
             });
     } else {
         // Add
         db.collection(collectionName).add(data)
             .then(() => {
-                showToast('Transaction added successfully!', 'success');
+                showToast(txType === 'transfer' ? `Transferred ₹ ${formatCurrency(amountVal)} from ${data.bank} to ${data.toBank}!` : 'Transaction added successfully!', 'success');
                 resetForm();
             })
             .catch(err => {
                 console.error("Error adding document: ", err);
-                showToast('Error adding transaction.', 'error');
+                showToast(txType === 'transfer' ? 'Error recording transfer.' : 'Error adding transaction.', 'error');
             });
     }
 });
@@ -1025,21 +1333,32 @@ function editTransaction(id) {
     const t = allTransactions.find(x => x.id === id);
     if (!t) return;
 
+    editMode = true;
+    currentEditId = id;
+    populateBankSelect();
     setTransactionType(t.type);
     document.getElementById('amount').value = t.amount;
     document.getElementById('transaction_date').value = t.date;
-    document.getElementById('description').value = t.description || '';
-    document.getElementById('bank_name').value = t.bank || '';
     document.getElementById('account_number').value = t.details || '';
 
-    editMode = true;
-    currentEditId = id;
-
-    formTitle.textContent = "Update Transaction";
-    submitBtn.innerHTML = `
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-        <span>Update Transaction</span>
-    `;
+    if (t.type === 'transfer') {
+        if (fromBankSelect) fromBankSelect.value = t.bank || '';
+        if (toBankSelect) toBankSelect.value = t.toBank || '';
+        updateTransferBalanceHints();
+        formTitle.textContent = "Update Transfer";
+        submitBtn.innerHTML = `
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+            <span>Update Transfer</span>
+        `;
+    } else {
+        document.getElementById('description').value = t.description || '';
+        document.getElementById('bank_name').value = t.bank || '';
+        formTitle.textContent = "Update Transaction";
+        submitBtn.innerHTML = `
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+            <span>Update Transaction</span>
+        `;
+    }
     cancelBtn.style.display = "inline-flex";
 
     openTab('add-transaction');
@@ -1047,18 +1366,22 @@ function editTransaction(id) {
 }
 
 function deleteTransaction(id) {
-    if (confirm("Are you sure you want to delete this transaction?")) {
+    const t = allTransactions.find(x => x.id === id);
+    const confirmMsg = t && t.type === 'transfer'
+        ? `Are you sure you want to delete this transfer (${t.bank} → ${t.toBank}, ₹ ${formatCurrency(t.amount)})?`
+        : "Are you sure you want to delete this transaction?";
+    if (confirm(confirmMsg)) {
         if (isDemoMode) {
             allTransactions = allTransactions.filter(x => x.id !== id);
             saveDemoTransactions();
-            showToast('Transaction deleted.', 'info');
+            showToast(t && t.type === 'transfer' ? 'Transfer deleted.' : 'Transaction deleted.', 'info');
             renderAll();
             return;
         }
 
         db.collection(collectionName).doc(id).delete()
             .then(() => {
-                showToast('Transaction deleted.', 'info');
+                showToast(t && t.type === 'transfer' ? 'Transfer deleted.' : 'Transaction deleted.', 'info');
             })
             .catch(err => {
                 console.error("Error removing document: ", err);
@@ -1072,8 +1395,10 @@ function resetForm() {
     document.getElementById('transaction_date').value = new Date().toISOString().split('T')[0];
     editMode = false;
     currentEditId = null;
+    clearTransferError();
     formTitle.textContent = "Add New Transaction";
     setTransactionType('expense');
+    updateTransferBalanceHints();
     cancelBtn.style.display = "none";
 }
 
@@ -1094,7 +1419,9 @@ function generateReport(e) {
         return;
     }
 
-    let filtered = allTransactions.filter(t => t.bank === bank);
+    let filtered = allTransactions.filter(t => 
+        t.bank === bank || (t.type === 'transfer' && t.toBank === bank)
+    );
 
     if (startDate) {
         filtered = filtered.filter(t => t.date >= startDate);
@@ -1126,8 +1453,8 @@ function generateReport(e) {
                         <th>Type</th>
                         <th>Category</th>
                         <th>Details</th>
-                        <th class="text-right">Income</th>
-                        <th class="text-right">Expense</th>
+                        <th class="text-right">Income / In</th>
+                        <th class="text-right">Expense / Out</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -1139,8 +1466,22 @@ function generateReport(e) {
         filtered.forEach(t => {
             const amount = parseFloat(t.amount) || 0;
             let incomeDisp = "-", expenseDisp = "-";
+            let typeLabel = capitalize(t.type);
+            let categoryLabel = t.description || '';
 
-            if (t.type === 'income') {
+            if (t.type === 'transfer') {
+                if (t.toBank === bank) {
+                    typeLabel = 'Transfer In';
+                    categoryLabel = `From ${t.bank || ''}`;
+                    incomeDisp = `₹ ${formatCurrency(amount)}`;
+                    totalIncome += amount;
+                } else {
+                    typeLabel = 'Transfer Out';
+                    categoryLabel = `To ${t.toBank || ''}`;
+                    expenseDisp = `₹ ${formatCurrency(amount)}`;
+                    totalExpense += amount;
+                }
+            } else if (t.type === 'income') {
                 incomeDisp = `₹ ${formatCurrency(amount)}`;
                 totalIncome += amount;
             } else {
@@ -1151,8 +1492,8 @@ function generateReport(e) {
             html += `
                 <tr>
                     <td>${t.date}</td>
-                    <td>${capitalize(t.type)}</td>
-                    <td>${escapeHtml(t.description || '')}</td>
+                    <td>${escapeHtml(typeLabel)}</td>
+                    <td>${escapeHtml(categoryLabel)}</td>
                     <td>${escapeHtml(t.details || '')}</td>
                     <td class="text-right" style="color: var(--income);">${incomeDisp}</td>
                     <td class="text-right" style="color: var(--expense);">${expenseDisp}</td>

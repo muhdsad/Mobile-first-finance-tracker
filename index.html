@@ -198,15 +198,19 @@
                 <form id="transaction-form">
                     <input type="hidden" id="transaction-id">
 
-                    <!-- Mobile-First Segmented Control for Expense vs Income -->
+                    <!-- Mobile-First Segmented Control for Expense vs Income vs Transfer -->
                     <div class="segmented-control" role="radiogroup" aria-label="Transaction Type">
-                        <button type="button" class="segment-btn active expense-active" id="segment-expense" onclick="setTransactionType('expense')">
+                        <button type="button" class="segment-btn active expense-active" id="segment-expense" role="radio" aria-checked="true" onclick="setTransactionType('expense')">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
                             <span>Expense</span>
                         </button>
-                        <button type="button" class="segment-btn" id="segment-income" onclick="setTransactionType('income')">
+                        <button type="button" class="segment-btn" id="segment-income" role="radio" aria-checked="false" onclick="setTransactionType('income')">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
                             <span>Income</span>
+                        </button>
+                        <button type="button" class="segment-btn" id="segment-transfer" role="radio" aria-checked="false" onclick="setTransactionType('transfer')">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+                            <span>Transfer</span>
                         </button>
                     </div>
 
@@ -214,6 +218,7 @@
                     <select id="transaction_type" required style="display: none;">
                         <option value="expense" selected>Expense</option>
                         <option value="income">Income</option>
+                        <option value="transfer">Transfer</option>
                     </select>
                     
                     <div class="form-grid two-col">
@@ -235,7 +240,7 @@
                         </div>
                     </div>
                     
-                    <div class="form-grid two-col" style="margin-top: 14px;">
+                    <div class="form-grid two-col" id="standard-fields-row" style="margin-top: 14px;">
                         <div class="form-group">
                             <label for="description">Category / Type</label>
                             <input type="text" id="description" list="category-suggestions" placeholder="e.g., Food, Salary, Rent">
@@ -282,6 +287,32 @@
                         </div>
                     </div>
 
+                    <!-- Transfer-Only Account Selection Row -->
+                    <div id="transfer-fields-row" class="transfer-fields-wrap" style="display: none; margin-top: 14px;">
+                        <div class="transfer-accounts-grid">
+                            <div class="form-group">
+                                <label for="from_bank">From Account *</label>
+                                <select id="from_bank" aria-describedby="from-bank-balance" onchange="onTransferBankChange()">
+                                    <option value="">-- Select Source Account --</option>
+                                </select>
+                                <span id="from-bank-balance" class="account-balance-hint"></span>
+                            </div>
+
+                            <button type="button" id="swap-banks-btn" class="btn-swap-accounts" onclick="swapTransferBanks()" title="Swap From & To accounts" aria-label="Swap source and destination accounts">
+                                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+                            </button>
+
+                            <div class="form-group">
+                                <label for="to_bank">To Account *</label>
+                                <select id="to_bank" aria-describedby="to-bank-balance transfer-error" onchange="onTransferBankChange()">
+                                    <option value="">-- Select Destination Account --</option>
+                                </select>
+                                <span id="to-bank-balance" class="account-balance-hint"></span>
+                            </div>
+                        </div>
+                        <p id="transfer-error" class="transfer-error-msg" role="alert" style="display: none;"></p>
+                    </div>
+
                     <div class="form-group" style="margin-top: 14px;">
                         <label for="account_number">Note / Additional Details</label>
                         <input type="text" id="account_number" placeholder="Optional details, receipt reference, or recipient">
@@ -319,6 +350,7 @@
                         <button type="button" class="filter-pill active" data-type="all" onclick="setTxFilterType('all', this)">All</button>
                         <button type="button" class="filter-pill" data-type="expense" onclick="setTxFilterType('expense', this)">Expenses</button>
                         <button type="button" class="filter-pill" data-type="income" onclick="setTxFilterType('income', this)">Income</button>
+                        <button type="button" class="filter-pill" data-type="transfer" onclick="setTxFilterType('transfer', this)">Transfers</button>
                     </div>
 
                     <select id="filter-bank" class="filter-bank-select" onchange="handleBankFilter(this.value)" title="Filter by bank">
@@ -374,9 +406,15 @@
         
         <!-- Tab 3: Bank Summary -->
         <div id="bank-summary" class="tab-content">
-            <div class="section-header">
-                <h2 class="section-title">Accounts & Balances</h2>
-                <p class="section-desc">Overview of your cash in hand and bank accounts</p>
+            <div class="section-header section-header-row">
+                <div>
+                    <h2 class="section-title">Accounts & Balances</h2>
+                    <p class="section-desc">Overview of your cash in hand and bank accounts</p>
+                </div>
+                <button type="button" class="btn-transfer btn-header-transfer no-print" onclick="openTransferForm()">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+                    <span>Transfer Funds</span>
+                </button>
             </div>
 
             <!-- Interactive Account Cards Grid -->
@@ -391,6 +429,7 @@
                             <th>Account Name</th>
                             <th>Total Income</th>
                             <th>Total Expense</th>
+                            <th>Transfers (Net)</th>
                             <th>Net Balance</th>
                         </tr>
                     </thead>
@@ -455,9 +494,7 @@
                 </form>
             </div>
             
-            <div id="report-result" class="print-only">
-                <!-- Javascript will populate report here -->
-            </div>
+            <div id="report-result" class="report-result-card"></div>
         </div>
 
         <!-- Bulk Edit Modal / Bottom Sheet -->
